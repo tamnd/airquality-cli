@@ -1,35 +1,67 @@
 // Package airquality is the library behind the airquality command line:
-// the HTTP client, request shaping, and the typed data models for airquality.
+// the HTTP client, request shaping, and the typed data models for the
+// Open-Meteo Air Quality API.
 //
-// The Client here is the spine every command shares. It sets a real
-// User-Agent, paces requests so a busy session stays polite, and retries the
-// transient failures (429 and 5xx) that any public site throws under load.
-// Build your endpoint calls and JSON decoding on top of it.
+// The Client sets a real User-Agent, paces requests, and retries transient
+// failures (429 and 5xx). All endpoint calls and JSON decoding build on top.
 package airquality
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
-	"strings"
 	"time"
 )
 
-// DefaultUserAgent identifies the client to airquality. A real, honest
-// User-Agent is both polite and the thing most likely to keep you unblocked.
+// DefaultUserAgent identifies the client to Open-Meteo.
 const DefaultUserAgent = "airquality/dev (+https://github.com/tamnd/airquality-cli)"
 
-// Host is the site this client talks to, and the host the URI driver in
-// domain.go claims. The scaffold points it at airquality.com; change it once you
-// know the real endpoints you want to read.
-const Host = "airquality.com"
+// Host is the Open-Meteo Air Quality API host.
+const Host = "air-quality-api.open-meteo.com"
 
 // BaseURL is the root every request is built from.
 const BaseURL = "https://" + Host
 
-// Client talks to airquality over HTTP.
+// AirQuality holds one hour of air quality measurements at a location.
+type AirQuality struct {
+	Time            string  `kit:"id" json:"time"`
+	PM10            float64 `json:"pm10"`
+	PM25            float64 `json:"pm2_5"`
+	CarbonMonoxide  float64 `json:"carbon_monoxide"`
+	Ozone           float64 `json:"ozone"`
+	SulphurDioxide  float64 `json:"sulphur_dioxide"`
+	NitrogenDioxide float64 `json:"nitrogen_dioxide"`
+	UVIndex         float64 `json:"uv_index"`
+}
+
+// wireResponse is the raw JSON shape returned by the Open-Meteo API.
+type wireResponse struct {
+	Latitude  float64 `json:"latitude"`
+	Longitude float64 `json:"longitude"`
+	Timezone  string  `json:"timezone"`
+	Hourly    struct {
+		Time            []string  `json:"time"`
+		PM10            []float64 `json:"pm10"`
+		PM25            []float64 `json:"pm2_5"`
+		CarbonMonoxide  []float64 `json:"carbon_monoxide"`
+		Ozone           []float64 `json:"ozone"`
+		SulphurDioxide  []float64 `json:"sulphur_dioxide"`
+		NitrogenDioxide []float64 `json:"nitrogen_dioxide"`
+		UVIndex         []float64 `json:"uv_index"`
+	} `json:"hourly"`
+}
+
+// safeGet returns slice[i] if i is within bounds, otherwise 0.0.
+func safeGet(s []float64, i int) float64 {
+	if i < len(s) {
+		return s[i]
+	}
+	return 0.0
+}
+
+// Client talks to the Open-Meteo Air Quality API over HTTP.
 type Client struct {
 	HTTP      *http.Client
 	UserAgent string
@@ -52,8 +84,7 @@ func NewClient() *Client {
 }
 
 // Get fetches url and returns the response body. It paces and retries according
-// to the client's settings. The caller owns nothing extra; the body is read
-// fully and closed here.
+// to the client's settings. The body is read fully and closed here.
 func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
 	var lastErr error
 	for attempt := 0; attempt <= c.Retries; attempt++ {
@@ -123,78 +154,40 @@ func backoff(attempt int) time.Duration {
 	return d
 }
 
-// Page is the scaffold's one example record: a single page, addressed by the
-// path that names it on airquality.com. It is a stand-in for the typed records you
-// will model from the real airquality endpoints. The kit struct tags make it
-// addressable as a resource URI (see domain.go): ID is the URI id, and Body is
-// the long text `airquality cat` and the Markdown export print.
-type Page struct {
-	ID    string `json:"id" kit:"id"`
-	URL   string `json:"url"`
-	Title string `json:"title,omitempty"`
-	Body  string `json:"body,omitempty" kit:"body"`
-}
-
-// GetPage fetches one page by its path (for example "wiki/Go") and returns it as
-// a record. The scaffold keeps a plain-text preview of the response as the body;
-// replace the parsing with the real fields once you know the endpoint's shape.
-func (c *Client) GetPage(ctx context.Context, path string) (*Page, error) {
-	path = strings.Trim(path, "/")
-	url := BaseURL + "/" + path
+// Forecast fetches hourly air quality for a lat/lon coordinate over the given
+// number of forecast days (1-7). Results are truncated to limit records.
+func (c *Client) Forecast(ctx context.Context, lat, lon float64, days, limit int) ([]AirQuality, error) {
+	url := fmt.Sprintf(
+		"%s/v1/air-quality?latitude=%g&longitude=%g&hourly=pm10,pm2_5,carbon_monoxide,ozone,sulphur_dioxide,nitrogen_dioxide,uv_index&forecast_days=%d",
+		BaseURL, lat, lon, days,
+	)
 	body, err := c.Get(ctx, url)
 	if err != nil {
 		return nil, err
 	}
-	return &Page{ID: path, URL: url, Title: path, Body: pageText(body)}, nil
-}
 
-// PageLinks fetches a page and returns the same-host pages it links to, as page
-// stubs. It shows the member-listing pattern the URI driver relies on: every
-// stub carries enough (an id and a URL) to be addressed and followed on its own.
-func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page, error) {
-	path = strings.Trim(path, "/")
-	body, err := c.Get(ctx, BaseURL+"/"+path)
-	if err != nil {
-		return nil, err
+	var wire wireResponse
+	if err := json.Unmarshal(body, &wire); err != nil {
+		return nil, fmt.Errorf("decode response: %w", err)
 	}
-	var out []*Page
-	seen := map[string]bool{}
-	for _, p := range linkPaths(body) {
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		out = append(out, &Page{ID: p, URL: BaseURL + "/" + p})
-		if limit > 0 && len(out) >= limit {
-			break
-		}
+
+	times := wire.Hourly.Time
+	out := make([]AirQuality, 0, len(times))
+	for i, t := range times {
+		out = append(out, AirQuality{
+			Time:            t,
+			PM10:            safeGet(wire.Hourly.PM10, i),
+			PM25:            safeGet(wire.Hourly.PM25, i),
+			CarbonMonoxide:  safeGet(wire.Hourly.CarbonMonoxide, i),
+			Ozone:           safeGet(wire.Hourly.Ozone, i),
+			SulphurDioxide:  safeGet(wire.Hourly.SulphurDioxide, i),
+			NitrogenDioxide: safeGet(wire.Hourly.NitrogenDioxide, i),
+			UVIndex:         safeGet(wire.Hourly.UVIndex, i),
+		})
+	}
+
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
 	}
 	return out, nil
-}
-
-var (
-	hrefRE = regexp.MustCompile(`href="(/[^":#?]+)"`)
-	tagRE  = regexp.MustCompile(`<[^>]+>`)
-)
-
-// linkPaths pulls the relative link targets out of an HTML response, so a list
-// op can turn each into an addressable page stub.
-func linkPaths(body []byte) []string {
-	var out []string
-	for _, m := range hrefRE.FindAllSubmatch(body, -1) {
-		if p := strings.Trim(string(m[1]), "/"); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-// pageText reduces an HTML response to a short plain-text preview, a stand-in
-// for the typed extract a real endpoint would hand you.
-func pageText(body []byte) string {
-	s := strings.Join(strings.Fields(tagRE.ReplaceAllString(string(body), " ")), " ")
-	if len(s) > 500 {
-		s = s[:500]
-	}
-	return s
 }
